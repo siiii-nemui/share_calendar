@@ -2,12 +2,13 @@
 
 import React, { useState, useMemo, useEffect, useRef } from 'react';
 import dayjs from 'dayjs';
-import { ChevronLeft, ChevronRight, Settings, Share2, Loader2, LogOut, ChevronDown, ChevronUp, X, HelpCircle } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Settings, Share2, Loader2, LogOut, ChevronDown, ChevronUp, HelpCircle, CalendarPlus } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { getContrastYIQ } from '@/lib/colorUtils';
 import { getHolidayName, getHolidaysForYears } from '@/lib/holidays';
 import SettingsModal, { TabType } from './SettingsModal';
 import HelpModal from './HelpModal';
+import BulkImportModal, { BulkImportRequest } from './BulkImportModal';
 import { supabase } from '@/lib/supabase';
 
 // 長押しで複数選択モードに入るまでの時間 (ms)
@@ -93,6 +94,7 @@ export default function CalendarApp({ loggedInCalendarId, calendarId, viewToken,
   const [settingsTab, setSettingsTab] = useState<TabType>('calendar');
   const [isDetailOpen, setIsDetailOpen] = useState(false);
   const [isHelpOpen, setIsHelpOpen] = useState(false);
+  const [isBulkImportOpen, setIsBulkImportOpen] = useState(false);
 
   const saveTimer = useRef<NodeJS.Timeout | null>(null);
 
@@ -291,6 +293,25 @@ export default function CalendarApp({ loggedInCalendarId, calendarId, viewToken,
     }, { onConflict: 'calendar_id,target_date' });
   };
 
+  // 複数日の予定をまとめて保存する。成功したら true を返す
+  const saveEventsToDB = async (updates: Record<string, EventData>) => {
+    if (isReadOnly || !actualCalendarId || actualCalendarId !== loggedInCalendarId) return false;
+
+    const updatedAt = new Date().toISOString();
+    const { error } = await supabase.from('events').upsert(
+      Object.entries(updates).map(([dateStr, evt]) => ({
+        calendar_id: actualCalendarId,
+        target_date: dateStr,
+        content: evt.content,
+        bg_color: evt.bg_color,
+        updated_at: updatedAt
+      })),
+      { onConflict: 'calendar_id,target_date' }
+    );
+    if (error) console.error('Failed to save events', error);
+    return !error;
+  };
+
   const handleContentChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const newContent = e.target.value;
     setEvents((prev) => ({
@@ -381,17 +402,44 @@ export default function CalendarApp({ loggedInCalendarId, calendarId, viewToken,
     setSelectedDates(new Set());
   };
 
+  // 選択中の全日付に背景色を適用する。
+  // 適用後に自動で選択解除すると、続けて色を押したときに元の日付を変更してしまうため、
+  // 「完了」が押されるまで選択状態を維持する。
   const applyColorToSelection = async (color: string) => {
-    const dates = Array.from(selectedDates);
-    setEvents(prev => {
-      const next = { ...prev };
-      dates.forEach(d => {
-        next[d] = { content: next[d]?.content || '', bg_color: color };
-      });
-      return next;
+    const previous: Record<string, EventData> = {};
+    const updates: Record<string, EventData> = {};
+    selectedDates.forEach(d => {
+      previous[d] = events[d] || { content: '', bg_color: 'transparent' };
+      updates[d] = { ...previous[d], bg_color: color };
     });
-    await Promise.all(dates.map(d => saveEventToDB(d, events[d]?.content || '', color)));
-    exitSelectionMode();
+    setEvents(prev => ({ ...prev, ...updates }));
+
+    if (!(await saveEventsToDB(updates))) {
+      setEvents(prev => ({ ...prev, ...previous }));
+      alert('背景色の保存に失敗しました。通信状況を確認して、もう一度お試しください。');
+    }
+  };
+
+  // --- 日程の一括入力 ---
+  const handleBulkImport = async ({ items, mode, color }: BulkImportRequest) => {
+    const updates: Record<string, EventData> = {};
+    items.forEach(({ date, content }) => {
+      const existing = events[date] || { content: '', bg_color: 'transparent' };
+      // 同じ日付が複数回出てくる場合は、上書きモードでも取り込み分同士は改行でつなげる
+      const base = updates[date]?.content ?? (mode === 'append' ? existing.content : '');
+      updates[date] = {
+        content: [base, content].filter(Boolean).join('\n'),
+        bg_color: color ?? existing.bg_color,
+      };
+    });
+
+    if (!(await saveEventsToDB(updates))) return false;
+
+    setEvents(prev => ({ ...prev, ...updates }));
+    const firstDate = Object.keys(updates).sort()[0];
+    setCurrentMonth(dayjs(firstDate).startOf('month'));
+    setIsBulkImportOpen(false);
+    return true;
   };
 
   // --- スワイプで月送り (モバイル・タッチのみ) ---
@@ -475,6 +523,15 @@ export default function CalendarApp({ loggedInCalendarId, calendarId, viewToken,
     setSettingsTab(tab);
     setIsSettingsOpen(true);
   };
+
+  // 複数選択中は、詳細パネルの内容を「選択した日付すべて」への操作に切り替える
+  const isMultiSelecting = selectionMode && !isReadOnly;
+  const sortedSelectedDates = Array.from(selectedDates).sort();
+  const selectionColors = new Set(sortedSelectedDates.map(d => events[d]?.bg_color || 'transparent'));
+  // パネルの背景色ボタンで強調表示する色（複数選択で色が混在している場合は強調しない）
+  const activePanelColor = isMultiSelecting
+    ? (selectionColors.size === 1 ? Array.from(selectionColors)[0] : null)
+    : currentEvent.bg_color;
 
   const headerTextColorClass = getContrastYIQ(themeColor);
 
@@ -607,7 +664,7 @@ export default function CalendarApp({ loggedInCalendarId, calendarId, viewToken,
         {/* ===== Left: Calendar Area ===== */}
         <div className={cn(
           "md:flex-[2] flex-col bg-white border-b md:border-b-0 md:border-r border-gray-200 overflow-hidden",
-          isDetailOpen ? "flex-[1] flex" : "flex-1 flex"
+          isDetailOpen && !isMultiSelecting ? "flex-[1] flex" : "flex-1 flex"
         )}>
         
         {/* Calendar Header */}
@@ -665,10 +722,10 @@ export default function CalendarApp({ loggedInCalendarId, calendarId, viewToken,
           <div className="grid grid-cols-7 auto-rows-max">
             {calendarDays.map((day, i) => {
               const dateStr = day.format('YYYY-MM-DD');
-              const isSelected = selectedDate === dateStr;
+              const isSelected = !isMultiSelecting && selectedDate === dateStr;
               const isCurrentMonth = day.month() === currentMonth.month();
               const isToday = dateStr === today;
-              const isMultiSelected = selectedDates.has(dateStr);
+              const isMultiSelected = isMultiSelecting && selectedDates.has(dateStr);
               const holidayName = holidays[dateStr];
               const eventData = events[dateStr];
               const activeColor = colorOptions.find(c => c.value === eventData?.bg_color);
@@ -741,7 +798,7 @@ export default function CalendarApp({ loggedInCalendarId, calendarId, viewToken,
         </div>
 
         {/* Monthly Memo (カレンダー下部) */}
-        <div className="border-t border-gray-200 bg-gray-50 shrink-0">
+        <div className={cn("border-t border-gray-200 bg-gray-50 shrink-0", isMultiSelecting && "hidden md:block")}>
           <button
             onClick={() => setMemoCollapsed(!memoCollapsed)}
             className="w-full flex items-center justify-between px-4 py-2 text-xs font-semibold text-gray-500 hover:bg-gray-100 transition-colors"
@@ -772,42 +829,28 @@ export default function CalendarApp({ loggedInCalendarId, calendarId, viewToken,
         </div>
       </div>
 
-      {/* ===== 複数選択ツールバー ===== */}
-      {selectionMode && (
-        <div className="fixed bottom-14 left-0 right-0 z-30 bg-white border-t border-gray-200 shadow-[0_-4px_15px_rgba(0,0,0,0.1)] px-4 py-3 flex items-center gap-3 flex-wrap md:left-auto md:right-4 md:bottom-4 md:rounded-xl md:border md:max-w-md">
-          <span className="text-xs sm:text-sm font-medium text-gray-700 shrink-0">{selectedDates.size}件選択中</span>
-          <div className="flex items-center gap-2 flex-wrap flex-1">
-            {colorOptions.map(c => (
-              <button
-                key={c.id}
-                onClick={() => applyColorToSelection(c.value)}
-                className="w-7 h-7 rounded-full border-2 border-gray-200 hover:scale-110 transition-transform shrink-0"
-                style={{ backgroundColor: c.value === 'transparent' ? '#fff' : c.value }}
-                title={c.label}
-              >
-                {c.value === 'transparent' && (
-                  <div className="w-full h-full rounded-full border-2 border-dashed border-gray-300" />
-                )}
-              </button>
-            ))}
-          </div>
-          <button
-            onClick={exitSelectionMode}
-            className="p-1.5 rounded-full hover:bg-gray-100 text-gray-500 shrink-0"
-            title="選択解除"
-          >
-            <X size={18} />
-          </button>
-        </div>
-      )}
-
       {/* ===== Right: Detail Panel ===== */}
       <div className={cn(
         "md:flex-[1] flex-col bg-white overflow-hidden shadow-[0_-4px_15px_rgba(0,0,0,0.05)] md:shadow-none z-10 md:z-auto border-t border-gray-200 md:border-t-0",
-        isDetailOpen ? "flex flex-[1.2] md:flex" : "hidden md:flex"
+        isMultiSelecting
+          ? "flex max-h-[50%] md:max-h-none"
+          : isDetailOpen ? "flex flex-[1.2] md:flex" : "hidden md:flex"
       )}>
         
         {/* Detail Header / Nav */}
+        {isMultiSelecting ? (
+          <div className="flex items-center justify-between gap-2 p-3 sm:p-4 border-b border-indigo-200 bg-indigo-50 shrink-0">
+            <div className="text-base sm:text-lg font-bold text-indigo-900">
+              {selectedDates.size}日を選択中
+            </div>
+            <button
+              onClick={exitSelectionMode}
+              className="px-4 py-1.5 sm:py-2 text-sm font-medium text-white bg-indigo-600 hover:bg-indigo-700 rounded-md transition-colors shrink-0"
+            >
+              完了
+            </button>
+          </div>
+        ) : (
         <div className="flex items-center justify-between p-3 sm:p-4 border-b border-gray-200 bg-gray-50 shrink-0">
           <div className="flex items-center">
             <button onClick={() => setIsDetailOpen(false)} className="md:hidden mr-1 p-1.5 text-gray-500 hover:bg-gray-200 rounded-full transition-colors" title="閉じる">
@@ -841,12 +884,31 @@ export default function CalendarApp({ loggedInCalendarId, calendarId, viewToken,
             <ChevronRight size={16} className="ml-1 hidden sm:block" />
           </button>
         </div>
+        )}
 
         {/* Detail Content */}
         <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-4">
           
+          {/* 選択中の日付一覧（タップで選択から外す） */}
+          {isMultiSelecting && (
+            <div>
+              <div className="text-xs font-semibold text-gray-500 mb-2">選択中の日付（タップで解除）</div>
+              <div className="flex flex-wrap gap-1.5 max-h-24 md:max-h-none overflow-y-auto">
+                {sortedSelectedDates.map(d => (
+                  <button
+                    key={d}
+                    onClick={() => toggleDateSelection(d)}
+                    className="px-2 py-1 text-xs font-medium bg-indigo-50 text-indigo-700 hover:bg-indigo-100 rounded-md border border-indigo-200 transition-colors"
+                  >
+                    {dayjs(d).format('M/D')}({['日', '月', '火', '水', '木', '金', '土'][dayjs(d).day()]})
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Templates (Hide in read-only) */}
-          {!isReadOnly && (
+          {!isReadOnly && !isMultiSelecting && (
             <div>
               <div className="flex items-center justify-between mb-2">
                 <div className="text-xs font-semibold text-gray-500">テンプレート挿入</div>
@@ -875,7 +937,9 @@ export default function CalendarApp({ loggedInCalendarId, calendarId, viewToken,
           {!isReadOnly && (
             <div>
               <div className="flex items-center justify-between mb-2">
-                <div className="text-xs font-semibold text-gray-500">背景色</div>
+                <div className="text-xs font-semibold text-gray-500">
+                  {isMultiSelecting ? `背景色（選択中の${selectedDates.size}日すべてに適用）` : '背景色'}
+                </div>
                 <button 
                   onClick={() => openSettings('color')}
                   className="text-xs text-blue-600 hover:underline"
@@ -887,10 +951,10 @@ export default function CalendarApp({ loggedInCalendarId, calendarId, viewToken,
                 {colorOptions.map(c => (
                   <button
                     key={c.id}
-                    onClick={() => handleColorChange(c.value)}
+                    onClick={() => isMultiSelecting ? applyColorToSelection(c.value) : handleColorChange(c.value)}
                     className={cn(
                       "w-8 h-8 rounded-full border-2 transition-all",
-                      currentEvent.bg_color === c.value || (currentEvent.bg_color === 'transparent' && c.value === 'transparent') 
+                      activePanelColor === c.value
                         ? "border-gray-800 scale-110" 
                         : "border-gray-200 hover:scale-105"
                     )}
@@ -907,6 +971,7 @@ export default function CalendarApp({ loggedInCalendarId, calendarId, viewToken,
           )}
 
           {/* Textarea or Read-Only display */}
+          {!isMultiSelecting && (
           <div className="flex-1 flex flex-col">
             <div className="flex items-center justify-between mb-2">
               <div className="text-xs font-semibold text-gray-500">予定詳細</div>
@@ -934,6 +999,7 @@ export default function CalendarApp({ loggedInCalendarId, calendarId, viewToken,
               />
             )}
           </div>
+          )}
           
         </div>
       </div>
@@ -942,6 +1008,13 @@ export default function CalendarApp({ loggedInCalendarId, calendarId, viewToken,
       {/* ===== Global Footer (Hide in read-only) ===== */}
       {!isReadOnly && actualCalendarId === loggedInCalendarId && (
         <footer className="h-14 bg-white border-t border-gray-200 flex items-center justify-around px-4 shrink-0 shadow-[0_-1px_3px_rgba(0,0,0,0.05)] z-20">
+          <button
+            onClick={() => setIsBulkImportOpen(true)}
+            className="flex flex-col items-center justify-center w-full h-full text-gray-500 hover:text-blue-600 transition-colors border-r border-gray-100"
+          >
+            <CalendarPlus size={18} />
+            <span className="text-[10px] mt-1 font-medium">日程一括入力</span>
+          </button>
           <button 
             onClick={() => openSettings('calendar')}
             className="flex flex-col items-center justify-center w-full h-full text-gray-500 hover:text-blue-600 transition-colors"
@@ -985,6 +1058,18 @@ export default function CalendarApp({ loggedInCalendarId, calendarId, viewToken,
             setIsSettingsOpen(false);
             if (onLogout) onLogout();
           }}
+        />
+      )}
+
+      {/* ===== Bulk Import Modal ===== */}
+      {isBulkImportOpen && !isReadOnly && actualCalendarId === loggedInCalendarId && (
+        <BulkImportModal
+          calendarId={actualCalendarId}
+          events={events}
+          templates={templates}
+          colorOptions={colorOptions}
+          onClose={() => setIsBulkImportOpen(false)}
+          onImport={handleBulkImport}
         />
       )}
 
