@@ -132,6 +132,9 @@ export default function CalendarApp({ loggedInCalendarId, calendarId, viewToken,
             .eq('calendar_id', targetId)
             .single();
 
+          // 通信エラー等は「削除された」と区別する (PGRST116 = 該当なし)
+          if (calError && calError.code !== 'PGRST116') throw calError;
+
           if (calError || !calData) {
             let msg = 'このカレンダーは削除されたか、存在しません。';
             
@@ -547,12 +550,12 @@ export default function CalendarApp({ loggedInCalendarId, calendarId, viewToken,
         <p>{errorMsg}</p>
         <button 
           onClick={() => {
-            if (onSwitchView) onSwitchView(null);
+            if (onSwitchView && calendarId !== loggedInCalendarId) onSwitchView(null);
             else window.location.reload();
           }}
           className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded text-sm font-medium transition-colors"
         >
-          {loggedInCalendarId ? 'マイカレンダーに戻る' : 'リロード'}
+          {loggedInCalendarId && calendarId !== loggedInCalendarId ? 'マイカレンダーに戻る' : 'リロード'}
         </button>
       </div>
     );
