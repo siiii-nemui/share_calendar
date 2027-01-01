@@ -3,12 +3,13 @@ import { supabase } from '@/lib/supabase';
 import bcrypt from 'bcryptjs';
 
 interface LoginProps {
-  onLogin: (calendarId: string, viewToken: string) => void;
+  onLogin: (calendarId: string, viewToken: string, remember: boolean) => void;
 }
 
 export default function Login({ onLogin }: LoginProps) {
   const [calendarId, setCalendarId] = useState('');
   const [password, setPassword] = useState('');
+  const [remember, setRemember] = useState(true);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
@@ -38,7 +39,7 @@ export default function Login({ onLogin }: LoginProps) {
         // 2. 存在する場合はパスワードチェック (bcrypt)
         const isMatch = await bcrypt.compare(password, existingCal.password_hash);
         if (isMatch) {
-          onLogin(existingCal.calendar_id, existingCal.view_token);
+          onLogin(existingCal.calendar_id, existingCal.view_token, remember);
         } else {
           setError('パスワードが間違っています。');
         }
@@ -62,7 +63,7 @@ export default function Login({ onLogin }: LoginProps) {
 
         if (insertError) throw insertError;
         if (newCal) {
-          onLogin(newCal.calendar_id, newCal.view_token);
+          onLogin(newCal.calendar_id, newCal.view_token, remember);
         }
       }
     } catch (err: any) {
@@ -111,6 +112,16 @@ export default function Login({ onLogin }: LoginProps) {
               placeholder="新規の場合はそのまま登録されます"
             />
           </div>
+
+          <label className="flex items-center gap-2 text-sm text-gray-700 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={remember}
+              onChange={(e) => setRemember(e.target.checked)}
+              className="w-4 h-4"
+            />
+            ログイン状態を保持する
+          </label>
 
           {error && <p className="text-xs text-red-500">{error}</p>}
 
